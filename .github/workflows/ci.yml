@@ -34,7 +34,9 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
             CARGO_INCREMENTAL: "0"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - name: Start ClickHouse, Postgres, and Redis containers in background
               run: |
@@ -68,20 +70,22 @@ jobs:
                   (
                     curl -fsSL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz \
                       | sudo tar -xz --strip-components=1 -C /usr/local
+                    printf '#!/bin/sh\nexec clang -fuse-ld=/usr/local/bin/mold "$@"\n' | sudo tee /usr/local/bin/mold-cc >/dev/null
+                    sudo chmod +x /usr/local/bin/mold-cc
                   ) &
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
                   wait "$p_mold"
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: rust-tests-ubuntu-24.04-v2
+                  shared-key: rust-tests-ubuntu-24.04-v3
                   save-if: ${{ github.ref == 'refs/heads/main' }}
             - uses: ./.github/actions/setup-test-litestream
             - name: Check formatting and compile tests
               run: |
                   set -euo pipefail
                   cargo fmt --all -- --check
-                  mold -run cargo test --locked --no-run
+                  cargo test --locked --no-run
             - name: Wait for ClickHouse, Postgres, and Redis readiness
               run: |
                   set -euo pipefail
@@ -112,7 +116,9 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
             CARGO_INCREMENTAL: "0"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
@@ -124,20 +130,22 @@ jobs:
                   (
                     curl -fsSL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz \
                       | sudo tar -xz --strip-components=1 -C /usr/local
+                    printf '#!/bin/sh\nexec clang -fuse-ld=/usr/local/bin/mold "$@"\n' | sudo tee /usr/local/bin/mold-cc >/dev/null
+                    sudo chmod +x /usr/local/bin/mold-cc
                   ) &
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
                   wait "$p_mold"
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: rust-integration-ubuntu-24.04-v2
-                  save-if: false
+                  shared-key: rust-integration-lib-ubuntu-24.04-v3
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
             - name: Build lib test binary and SDK in parallel
               run: |
                   set -euo pipefail
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
                   pid_sdk=$!
-                  mold -run cargo test --locked --lib --no-run
+                  cargo test --locked --lib --no-run
                   wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
                   cat /tmp/sdk-build.log
             - name: Run ignored streaming and spare host tests
@@ -149,7 +157,9 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
             CARGO_INCREMENTAL: "0"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
@@ -161,27 +171,29 @@ jobs:
                   (
                     curl -fsSL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz \
                       | sudo tar -xz --strip-components=1 -C /usr/local
+                    printf '#!/bin/sh\nexec clang -fuse-ld=/usr/local/bin/mold "$@"\n' | sudo tee /usr/local/bin/mold-cc >/dev/null
+                    sudo chmod +x /usr/local/bin/mold-cc
                   ) &
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
                   wait "$p_mold"
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: rust-integration-ubuntu-24.04-v2
+                  shared-key: rust-integration-it-ubuntu-24.04-v3
                   save-if: ${{ github.ref == 'refs/heads/main' }}
             - name: Build runtime, integration tests, and SDK in parallel
               run: |
                   set -euo pipefail
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
                   pid_sdk=$!
-                  mold -run cargo test --locked --test it --test host_memory --no-run
+                  cargo test --locked --test it --test host_memory --no-run
                   wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
                   cat /tmp/sdk-build.log
             - name: Run ignored integration tests
               run: |
                   set -euo pipefail
                   cargo test --locked --test host_memory -- --ignored
-                  cargo test --locked --test it -- --ignored
+                  cargo test --locked --test it -- --ignored --test-threads=8
 
     rust-examples:
         name: SDK package and examples
@@ -252,13 +264,29 @@ jobs:
                   p_docs=$!
                   (cd sdk && bun pm pack --dry-run --ignore-scripts) > /tmp/pack.log 2>&1 &
                   p_pack=$!
-                  (cd sdk && bun test --parallel --timeout 60000 ./.test-dist/tests) > /tmp/sdk-test.log 2>&1 &
-                  p_test=$!
+                  mapfile -t test_files < <(find sdk/.test-dist/tests -name '*.test.js' | sort)
+                  echo "Sharding ${#test_files[@]} SDK test files across 4 parallel workers"
+                  pids=()
+                  for shard in 0 1 2 3; do
+                      shard_files=()
+                      for i in "${!test_files[@]}"; do
+                          if (( i % 4 == shard )); then
+                              shard_files+=("./${test_files[$i]#sdk/}")
+                          fi
+                      done
+                      (cd sdk && bun test --parallel --timeout 60000 "${shard_files[@]}") > "/tmp/sdk-test-$shard.log" 2>&1 &
+                      pids+=($!)
+                  done
                   rc=0
-                  wait "$p_test" || rc=1
+                  for pid in "${pids[@]}"; do
+                      wait "$pid" || rc=1
+                  done
                   wait "$p_docs" || rc=1
                   wait "$p_pack" || rc=1
-                  echo "=== sdk test ===" && cat /tmp/sdk-test.log
+                  for shard in 0 1 2 3; do
+                      echo "=== sdk test shard $shard ==="
+                      tail -n 10 "/tmp/sdk-test-$shard.log"
+                  done
                   echo "=== sdk docs ===" && cat /tmp/sdk-docs.log
                   echo "=== pack ===" && cat /tmp/pack.log
                   exit "$rc"

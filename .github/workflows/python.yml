@@ -12,7 +12,9 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
             CARGO_INCREMENTAL: "0"
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         strategy:
             fail-fast: false
             matrix:
@@ -33,18 +35,20 @@ jobs:
                   (
                     curl -fsSL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz \
                       | sudo tar -xz --strip-components=1 -C /usr/local
+                    printf '#!/bin/sh\nexec clang -fuse-ld=/usr/local/bin/mold "$@"\n' | sudo tee /usr/local/bin/mold-cc >/dev/null
+                    sudo chmod +x /usr/local/bin/mold-cc
                   ) &
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
                   wait "$p_mold"
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: validation-ubuntu-24.04-v2
+                  shared-key: validation-ubuntu-24.04-v3
                   save-if: ${{ github.ref == 'refs/heads/main' && matrix.python == '3.14' }}
             - name: Build native runtime, sync Python deps, and build SDK in parallel
               run: |
                   set -euo pipefail
-                  mold -run cargo build --locked > /tmp/cargo-build.log 2>&1 &
+                  cargo build --locked > /tmp/cargo-build.log 2>&1 &
                   p_rust=$!
                   (cd sdk-python && uv sync --locked --compile-bytecode --all-extras --no-install-package durable-actors-runtime) > /tmp/uv-sync.log 2>&1 &
                   p_uv=$!
