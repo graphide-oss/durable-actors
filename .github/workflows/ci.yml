@@ -34,8 +34,7 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
-            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
-            CARGO_INCREMENTAL: "0"
+            CARGO_INCREMENTAL: "1"
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - name: Start ClickHouse, Postgres, and Redis containers in background
@@ -76,15 +75,27 @@ jobs:
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
                   wait "$p_mold"
-            - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+            - uses: actions/cache@v4
+              id: rust-cache
               with:
-                  shared-key: rust-tests-ubuntu-24.04-v3
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  path: |
+                      ~/.cargo/registry/index/
+                      ~/.cargo/registry/cache/
+                      ~/.cargo/git/db/
+                      target/debug/deps/
+                      target/debug/build/
+                      target/debug/incremental/
+                      target/debug/.fingerprint/
+                  key: rust-inc-v4-tests-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: |
+                      rust-inc-v4-tests-
             - uses: ./.github/actions/setup-test-litestream
             - name: Check formatting and compile tests
               run: |
                   set -euo pipefail
                   cargo fmt --all -- --check
+                  # Always recompile and relink the workspace crate (using incremental CGU cache)
+                  rm -rf target/debug/deps/durable_actors* target/debug/deps/libdurable_actors* target/debug/deps/it-* target/debug/deps/host_memory-* target/debug/.fingerprint/durable-actors-*
                   cargo test --locked --no-run
             - name: Wait for ClickHouse, Postgres, and Redis readiness
               run: |
@@ -116,8 +127,7 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
-            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
-            CARGO_INCREMENTAL: "0"
+            CARGO_INCREMENTAL: "1"
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - uses: oven-sh/setup-bun@v2
@@ -136,15 +146,25 @@ jobs:
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
                   wait "$p_mold"
-            - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+            - uses: actions/cache@v4
               with:
-                  shared-key: rust-integration-lib-ubuntu-24.04-v3
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  path: |
+                      ~/.cargo/registry/index/
+                      ~/.cargo/registry/cache/
+                      ~/.cargo/git/db/
+                      target/debug/deps/
+                      target/debug/build/
+                      target/debug/incremental/
+                      target/debug/.fingerprint/
+                  key: rust-inc-v4-lib-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: |
+                      rust-inc-v4-lib-
             - name: Build lib test binary and SDK in parallel
               run: |
                   set -euo pipefail
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
                   pid_sdk=$!
+                  rm -rf target/debug/deps/durable_actors* target/debug/deps/libdurable_actors* target/debug/.fingerprint/durable-actors-*
                   cargo test --locked --lib --no-run
                   wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
                   cat /tmp/sdk-build.log
@@ -157,8 +177,7 @@ jobs:
         runs-on: graphide-linux-x64-32
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
-            CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
-            CARGO_INCREMENTAL: "0"
+            CARGO_INCREMENTAL: "1"
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: /usr/local/bin/mold-cc
         steps:
             - uses: oven-sh/setup-bun@v2
@@ -177,15 +196,25 @@ jobs:
                   p_mold=$!
                   rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
                   wait "$p_mold"
-            - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+            - uses: actions/cache@v4
               with:
-                  shared-key: rust-integration-it-ubuntu-24.04-v3
-                  save-if: ${{ github.ref == 'refs/heads/main' }}
+                  path: |
+                      ~/.cargo/registry/index/
+                      ~/.cargo/registry/cache/
+                      ~/.cargo/git/db/
+                      target/debug/deps/
+                      target/debug/build/
+                      target/debug/incremental/
+                      target/debug/.fingerprint/
+                  key: rust-inc-v4-it-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: |
+                      rust-inc-v4-it-
             - name: Build runtime, integration tests, and SDK in parallel
               run: |
                   set -euo pipefail
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
                   pid_sdk=$!
+                  rm -rf target/debug/deps/durable_actors* target/debug/deps/libdurable_actors* target/debug/deps/it-* target/debug/deps/host_memory-* target/debug/.fingerprint/durable-actors-*
                   cargo test --locked --test it --test host_memory --no-run
                   wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
                   cat /tmp/sdk-build.log
@@ -264,13 +293,13 @@ jobs:
                   p_docs=$!
                   (cd sdk && bun pm pack --dry-run --ignore-scripts) > /tmp/pack.log 2>&1 &
                   p_pack=$!
-                  mapfile -t test_files < <(find sdk/.test-dist/tests -name '*.test.js' | sort)
-                  echo "Sharding ${#test_files[@]} SDK test files across 4 parallel workers"
+                  mapfile -t test_files < <(find sdk/.test-dist/tests -name '*.test.js' -printf '%s %p\n' | sort -rn | awk '{print $2}')
+                  echo "Sharding ${#test_files[@]} SDK test files across 8 parallel workers"
                   pids=()
-                  for shard in 0 1 2 3; do
+                  for shard in $(seq 0 7); do
                       shard_files=()
                       for i in "${!test_files[@]}"; do
-                          if (( i % 4 == shard )); then
+                          if (( i % 8 == shard )); then
                               shard_files+=("./${test_files[$i]#sdk/}")
                           fi
                       done
@@ -283,7 +312,7 @@ jobs:
                   done
                   wait "$p_docs" || rc=1
                   wait "$p_pack" || rc=1
-                  for shard in 0 1 2 3; do
+                  for shard in $(seq 0 7); do
                       echo "=== sdk test shard $shard ==="
                       tail -n 10 "/tmp/sdk-test-$shard.log"
                   done
