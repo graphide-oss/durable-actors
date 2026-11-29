@@ -27,19 +27,8 @@ jobs:
                   python-version: ${{ matrix.python }}
                   enable-cache: true
                   cache-dependency-glob: sdk-python/uv.lock
-            - name: Configure fast linker and install Rust toolchain
-              run: |
-                  SEP=$'\x1f'
-                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  elif command -v mold >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  fi
-                  rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+            - name: Install Rust toolchain
+              run: rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
                   shared-key: validation-ubuntu-24.04-v2
@@ -69,7 +58,7 @@ jobs:
                   set -euo pipefail
                   (cd sdk-python && uv run --no-sync ruff check src tests && uv run --no-sync ruff format --check src tests && uv run --no-sync mypy src/durable_actors && uv run --no-sync pyright) > /tmp/py-lint.log 2>&1 &
                   p_lint=$!
-                  (cd sdk-python && uv run --no-sync pytest -q -n auto) > /tmp/pytest.log 2>&1 &
+                  (cd sdk-python && uv run --no-sync pytest -q -n 8 --durations=5) > /tmp/pytest.log 2>&1 &
                   p_pytest=$!
                   bun test --timeout 60000 ./sdk/.test-dist/tests/cli/python.test.js > /tmp/bun-py.log 2>&1 &
                   p_bun=$!

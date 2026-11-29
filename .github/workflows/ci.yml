@@ -35,66 +35,62 @@ jobs:
         env:
             CARGO_PROFILE_DEV_DEBUG: "0"
             CARGO_INCREMENTAL: "0"
-        services:
-            clickhouse:
-                image: clickhouse/clickhouse-server:26.6
-                env:
-                    CLICKHOUSE_DB: trace_test
-                    CLICKHOUSE_USER: trace_test
-                    CLICKHOUSE_PASSWORD: local-test-only
-                    CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
-                ports:
-                    - 8123:8123
-                options: >-
-                    --health-cmd "wget -q -O - http://localhost:8123/ping"
-                    --health-interval 1s
-                    --health-timeout 2s
-                    --health-retries 30
-            postgres:
-                image: postgres:16
-                env:
-                    POSTGRES_DB: durable_actors_test
-                    POSTGRES_PASSWORD: postgres
-                    POSTGRES_USER: postgres
-                ports:
-                    - 5432:5432
-                options: >-
-                    --health-cmd "pg_isready -U postgres -d durable_actors_test"
-                    --health-interval 1s
-                    --health-timeout 2s
-                    --health-retries 30
-            redis:
-                image: redis:7.2-alpine
-                ports:
-                    - 6379:6379
-                options: >-
-                    --health-cmd "redis-cli ping"
-                    --health-interval 1s
-                    --health-timeout 2s
-                    --health-retries 30
         steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Configure fast linker and install Rust toolchain
+            - name: Start ClickHouse, Postgres, and Redis containers in background
               run: |
-                  echo "CPUs: $(nproc); tools: mold=$(command -v mold || echo none) lld=$(command -v lld || echo none) clang=$(command -v clang || echo none) rustc=$(rustc --version 2>/dev/null || echo none)"
-                  SEP=$'\x1f'
-                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  elif command -v mold >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  fi
-                  rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
+                  set -euo pipefail
+                  RUNNER_TRACKING_ID="" setsid docker run -d --name ci-clickhouse \
+                    -e CLICKHOUSE_DB=trace_test \
+                    -e CLICKHOUSE_USER=trace_test \
+                    -e CLICKHOUSE_PASSWORD=local-test-only \
+                    -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 \
+                    -p 8123:8123 \
+                    --tmpfs /var/lib/clickhouse:rw \
+                    clickhouse/clickhouse-server:26.6 </dev/null >/tmp/start-clickhouse.log 2>&1 &
+                  RUNNER_TRACKING_ID="" setsid docker run -d --name ci-postgres \
+                    -e POSTGRES_DB=durable_actors_test \
+                    -e POSTGRES_PASSWORD=postgres \
+                    -e POSTGRES_USER=postgres \
+                    -p 5432:5432 \
+                    --tmpfs /var/lib/postgresql/data:rw \
+                    postgres:16 -c fsync=off -c synchronous_commit=off -c full_page_writes=off </dev/null >/tmp/start-postgres.log 2>&1 &
+                  RUNNER_TRACKING_ID="" setsid docker run -d --name ci-redis \
+                    -p 6379:6379 \
+                    redis:7.2-alpine --save "" --appendonly no </dev/null >/tmp/start-redis.log 2>&1 &
+                  sleep 0.2
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Install Rust toolchain
+              run: rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
                   shared-key: rust-tests-ubuntu-24.04-v2
                   save-if: ${{ github.ref == 'refs/heads/main' }}
             - uses: ./.github/actions/setup-test-litestream
-            - name: Check formatting
-              run: cargo fmt --all -- --check
+            - name: Check formatting and compile tests
+              run: |
+                  set -euo pipefail
+                  cargo fmt --all -- --check
+                  cargo test --locked --no-run
+            - name: Wait for ClickHouse, Postgres, and Redis readiness
+              run: |
+                  set -euo pipefail
+                  for i in $(seq 1 90); do
+                    ch_ok=0; pg_ok=0; rd_ok=0
+                    curl -fsS http://127.0.0.1:8123/ping >/dev/null 2>&1 && ch_ok=1
+                    docker exec ci-postgres pg_isready -U postgres -d durable_actors_test >/dev/null 2>&1 && pg_ok=1
+                    docker exec ci-redis redis-cli ping >/dev/null 2>&1 && rd_ok=1
+                    if [ "$ch_ok" = 1 ] && [ "$pg_ok" = 1 ] && [ "$rd_ok" = 1 ]; then
+                      echo "All services ready after ${i}s"
+                      exit 0
+                    fi
+                    sleep 1
+                  done
+                  echo "Services failed to become ready"
+                  cat /tmp/start-clickhouse.log /tmp/start-postgres.log /tmp/start-redis.log || true
+                  exit 1
             - name: Run tests
               env:
                   DURABLE_ACTORS_TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/durable_actors_test?sslmode=disable
@@ -114,19 +110,8 @@ jobs:
               with:
                   bun-version: "1.4.2"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Configure fast linker and install Rust toolchain
-              run: |
-                  SEP=$'\x1f'
-                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  elif command -v mold >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-                  elif command -v lld >/dev/null 2>&1; then
-                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-                  fi
-                  rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+            - name: Install Rust toolchain
+              run: rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
                   shared-key: rust-integration-ubuntu-24.04-v2
@@ -137,6 +122,7 @@ jobs:
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
                   pid_sdk=$!
                   cargo build --locked --bins --tests
+                  cargo test --locked --no-run
                   wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
                   cat /tmp/sdk-build.log
             - name: Run WebSocket and restart integration tests in parallel
@@ -201,7 +187,7 @@ jobs:
                   bun-version: "1.4.2"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - run: bun install --frozen-lockfile
-            - name: Format checks, HTTP docs check, and SDK tests in parallel
+            - name: Format checks, HTTP docs check, and SDK build in parallel
               run: |
                   set -euo pipefail
                   bun run --bun --cwd sdk format:check > /tmp/fmt-sdk.log 2>&1 &
@@ -210,7 +196,7 @@ jobs:
                   p2=$!
                   bun run --bun docs:check > /tmp/docs-check.log 2>&1 &
                   p3=$!
-                  bun run --bun --cwd sdk test > /tmp/sdk-test.log 2>&1 &
+                  (cd sdk && bun run --bun clean && bun run --bun build && bun tests/prepare.mjs && bunx tsc -p tsconfig.test.json) > /tmp/sdk-build.log 2>&1 &
                   p4=$!
                   rc=0
                   wait "$p1" || rc=1
@@ -220,20 +206,44 @@ jobs:
                   echo "=== sdk format:check ===" && cat /tmp/fmt-sdk.log
                   echo "=== observer-ui format:check ===" && cat /tmp/fmt-ui.log
                   echo "=== docs:check ===" && cat /tmp/docs-check.log
-                  echo "=== sdk test ===" && cat /tmp/sdk-test.log
+                  echo "=== sdk build ===" && cat /tmp/sdk-build.log
                   exit "$rc"
-            - name: Build TypeScript documentation and verify npm package
+            - name: Run SDK tests, docs build, and pack dry-run in parallel
               run: |
                   set -euo pipefail
                   bun run --bun --cwd sdk docs > /tmp/sdk-docs.log 2>&1 &
-                  p1=$!
+                  p_docs=$!
                   (cd sdk && bun pm pack --dry-run --ignore-scripts) > /tmp/pack.log 2>&1 &
-                  p2=$!
+                  p_pack=$!
+                  mapfile -t test_files < <(find sdk/.test-dist/tests -name '*.test.js' | sort)
+                  echo "Sharding ${#test_files[@]} SDK test files across 8 parallel workers"
+                  pids=()
+                  for shard in $(seq 0 7); do
+                      shard_files=()
+                      for i in "${!test_files[@]}"; do
+                          if (( i % 8 == shard )); then
+                              shard_files+=("${test_files[$i]#sdk/}")
+                          fi
+                      done
+                      if (( ${#shard_files[@]} > 0 )); then
+                          (cd sdk && bun test --parallel --timeout 60000 "${shard_files[@]}") > "/tmp/sdk-test-$shard.log" 2>&1 &
+                          pids+=($!)
+                      fi
+                  done
                   rc=0
-                  wait "$p1" || rc=1
-                  wait "$p2" || rc=1
-                  cat /tmp/sdk-docs.log
-                  cat /tmp/pack.log
+                  for pid in "${pids[@]}"; do
+                      wait "$pid" || rc=1
+                  done
+                  wait "$p_docs" || rc=1
+                  wait "$p_pack" || rc=1
+                  for shard in $(seq 0 7); do
+                      if [ -f "/tmp/sdk-test-$shard.log" ]; then
+                          echo "=== sdk test shard $shard ==="
+                          tail -n 10 "/tmp/sdk-test-$shard.log"
+                      fi
+                  done
+                  echo "=== sdk docs ===" && cat /tmp/sdk-docs.log
+                  echo "=== pack ===" && cat /tmp/pack.log
                   exit "$rc"
             - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
               with:
