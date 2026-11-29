@@ -27,8 +27,16 @@ jobs:
                   python-version: ${{ matrix.python }}
                   enable-cache: true
                   cache-dependency-glob: sdk-python/uv.lock
-            - name: Install Rust toolchain
-              run: rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+            - name: Install Rust toolchain and mold linker
+              run: |
+                  set -euo pipefail
+                  (
+                    curl -fsSL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz \
+                      | sudo tar -xz --strip-components=1 -C /usr/local
+                  ) &
+                  p_mold=$!
+                  rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+                  wait "$p_mold"
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
                   shared-key: validation-ubuntu-24.04-v2
@@ -36,9 +44,9 @@ jobs:
             - name: Build native runtime, sync Python deps, and build SDK in parallel
               run: |
                   set -euo pipefail
-                  cargo build --locked > /tmp/cargo-build.log 2>&1 &
+                  mold -run cargo build --locked > /tmp/cargo-build.log 2>&1 &
                   p_rust=$!
-                  (cd sdk-python && uv sync --locked --all-extras --no-install-package durable-actors-runtime) > /tmp/uv-sync.log 2>&1 &
+                  (cd sdk-python && uv sync --locked --compile-bytecode --all-extras --no-install-package durable-actors-runtime) > /tmp/uv-sync.log 2>&1 &
                   p_uv=$!
                   (bun install --frozen-lockfile && bun run --bun --cwd sdk build && bun run --bun --cwd sdk tsc -p tsconfig.test.json) > /tmp/sdk-build.log 2>&1 &
                   p_sdk=$!
