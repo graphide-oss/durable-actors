@@ -9,7 +9,10 @@ permissions:
 jobs:
     python:
         name: Python ${{ matrix.python }}
-        runs-on: blacksmith-4vcpu-ubuntu-2404
+        runs-on: graphide-linux-x64-32
+        env:
+            CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_INCREMENTAL: "0"
         strategy:
             fail-fast: false
             matrix:
@@ -24,38 +27,60 @@ jobs:
                   python-version: ${{ matrix.python }}
                   enable-cache: true
                   cache-dependency-glob: sdk-python/uv.lock
-            - name: Install Rust toolchain
-              run: rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+            - name: Configure fast linker and install Rust toolchain
+              run: |
+                  SEP=$'\x1f'
+                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  elif command -v mold >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  fi
+                  rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: validation-ubuntu-24.04
+                  shared-key: validation-ubuntu-24.04-v2
                   save-if: ${{ github.ref == 'refs/heads/main' && matrix.python == '3.14' }}
-            - name: Build native runtime
-              run: cargo build --locked
-            - name: Install Python dependencies
-              working-directory: sdk-python
-              run: uv sync --locked --all-extras --no-install-package durable-actors-runtime
-            - name: Check source and generated client types
-              working-directory: sdk-python
+            - name: Build native runtime, sync Python deps, and build SDK in parallel
               run: |
-                  uv run --no-sync ruff check src tests
-                  uv run --no-sync ruff format --check src tests
-                  uv run --no-sync mypy src/durable_actors
-                  uv run --no-sync pyright
-            - name: Test Python actors against the Rust runtime
-              working-directory: sdk-python
-              env:
-                  DURABLE_ACTORS_TEST_RUNTIME: ${{ github.workspace }}/target/debug/durable-actors
-              run: uv run --no-sync pytest -q -n auto
-            - name: Check Bun CLI compatibility with Python projects
+                  set -euo pipefail
+                  cargo build --locked > /tmp/cargo-build.log 2>&1 &
+                  p_rust=$!
+                  (cd sdk-python && uv sync --locked --all-extras --no-install-package durable-actors-runtime) > /tmp/uv-sync.log 2>&1 &
+                  p_uv=$!
+                  (bun install --frozen-lockfile && bun run --bun --cwd sdk build && bun run --bun --cwd sdk tsc -p tsconfig.test.json) > /tmp/sdk-build.log 2>&1 &
+                  p_sdk=$!
+                  rc=0
+                  wait "$p_rust" || rc=1
+                  wait "$p_uv" || rc=1
+                  wait "$p_sdk" || rc=1
+                  echo "=== cargo build ===" && cat /tmp/cargo-build.log
+                  echo "=== uv sync ===" && cat /tmp/uv-sync.log
+                  echo "=== sdk build ===" && cat /tmp/sdk-build.log
+                  exit "$rc"
+            - name: Lint, typecheck, pytest, and Bun CLI compatibility in parallel
               env:
                   DURABLE_ACTORS_TEST_RUNTIME: ${{ github.workspace }}/target/debug/durable-actors
                   DURABLE_ACTORS_TEST_PYTHON: ${{ github.workspace }}/sdk-python/.venv/bin/python
               run: |
-                  bun install --frozen-lockfile
-                  bun run --bun --cwd sdk build
-                  bun run --bun --cwd sdk tsc -p tsconfig.test.json
-                  bun test --timeout 60000 ./sdk/.test-dist/tests/cli/python.test.js
+                  set -euo pipefail
+                  (cd sdk-python && uv run --no-sync ruff check src tests && uv run --no-sync ruff format --check src tests && uv run --no-sync mypy src/durable_actors && uv run --no-sync pyright) > /tmp/py-lint.log 2>&1 &
+                  p_lint=$!
+                  (cd sdk-python && uv run --no-sync pytest -q -n auto) > /tmp/pytest.log 2>&1 &
+                  p_pytest=$!
+                  bun test --timeout 60000 ./sdk/.test-dist/tests/cli/python.test.js > /tmp/bun-py.log 2>&1 &
+                  p_bun=$!
+                  rc=0
+                  wait "$p_lint" || rc=1
+                  wait "$p_pytest" || rc=1
+                  wait "$p_bun" || rc=1
+                  echo "=== ruff/mypy/pyright ===" && cat /tmp/py-lint.log
+                  echo "=== pytest ===" && cat /tmp/pytest.log
+                  echo "=== bun python CLI ===" && cat /tmp/bun-py.log
+                  exit "$rc"
             - name: Build distributions
               if: matrix.python == '3.14'
               working-directory: sdk-python

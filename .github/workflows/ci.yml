@@ -18,7 +18,7 @@ jobs:
 
     collector:
         name: Collector exporter
-        runs-on: blacksmith-2vcpu-ubuntu-2404
+        runs-on: graphide-linux-x64-16
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -31,9 +31,10 @@ jobs:
 
     rust:
         name: Rust runtime
-        runs-on: blacksmith-4vcpu-ubuntu-2404
+        runs-on: graphide-linux-x64-32
         env:
-            CARGO_PROFILE_DEV_DEBUG: line-tables-only
+            CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_INCREMENTAL: "0"
         services:
             clickhouse:
                 image: clickhouse/clickhouse-server:26.6
@@ -46,9 +47,9 @@ jobs:
                     - 8123:8123
                 options: >-
                     --health-cmd "wget -q -O - http://localhost:8123/ping"
-                    --health-interval 5s
-                    --health-timeout 5s
-                    --health-retries 10
+                    --health-interval 1s
+                    --health-timeout 2s
+                    --health-retries 30
             postgres:
                 image: postgres:16
                 env:
@@ -59,28 +60,37 @@ jobs:
                     - 5432:5432
                 options: >-
                     --health-cmd "pg_isready -U postgres -d durable_actors_test"
-                    --health-interval 5s
-                    --health-timeout 5s
-                    --health-retries 10
+                    --health-interval 1s
+                    --health-timeout 2s
+                    --health-retries 30
             redis:
                 image: redis:7.2-alpine
                 ports:
                     - 6379:6379
                 options: >-
                     --health-cmd "redis-cli ping"
-                    --health-interval 5s
-                    --health-timeout 5s
-                    --health-retries 10
+                    --health-interval 1s
+                    --health-timeout 2s
+                    --health-retries 30
         steps:
-            - uses: oven-sh/setup-bun@v2
-              with:
-                  bun-version: "1.4.2"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-            - name: Install Rust toolchain
-              run: rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
+            - name: Configure fast linker and install Rust toolchain
+              run: |
+                  echo "CPUs: $(nproc); tools: mold=$(command -v mold || echo none) lld=$(command -v lld || echo none) clang=$(command -v clang || echo none) rustc=$(rustc --version 2>/dev/null || echo none)"
+                  SEP=$'\x1f'
+                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  elif command -v mold >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  fi
+                  rustup toolchain install 1.91.0 --profile minimal --component rustfmt && rustup default 1.91.0
             - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
               with:
-                  shared-key: rust-tests-ubuntu-24.04
+                  shared-key: rust-tests-ubuntu-24.04-v2
                   save-if: ${{ github.ref == 'refs/heads/main' }}
             - uses: ./.github/actions/setup-test-litestream
             - name: Check formatting
@@ -91,56 +101,150 @@ jobs:
                   DURABLE_ACTORS_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
                   DURABLE_ACTORS_TEST_REDIS_URL: redis://127.0.0.1:6379
               run: cargo test --locked --no-fail-fast
-            - run: bun install --frozen-lockfile
-            - run: bun run --bun --cwd sdk build
-            - name: Check the npm package and packaged actors on Bun
-              run: bun run --bun --cwd sdk package:check
-            - if: github.event_name == 'push'
-              run: cargo build --locked
-            - name: Run WebSocket and restart integration tests
-              if: github.event_name == 'push'
-              run: cargo test --locked -- --ignored
-            - name: Check the Express and React example
-              working-directory: examples/chat
-              run: |
-                  bun ../../sdk/dist/cli.js generate src/actors.ts
-                  bun run build
-            - name: Check the AI chat example
-              working-directory: examples/ai-chat
-              run: bun run build
-            - name: Check the documents example
-              working-directory: examples/documents
-              run: |
-                  bun ../../sdk/dist/cli.js generate src/actors.ts
-                  bun run build
 
-    npm:
-        name: TypeScript package
-        runs-on: blacksmith-4vcpu-ubuntu-2404
+    rust-integration:
+        name: Rust integration tests
+        if: github.event_name == 'push'
+        runs-on: graphide-linux-x64-32
+        env:
+            CARGO_PROFILE_DEV_DEBUG: "0"
+            CARGO_INCREMENTAL: "0"
+        steps:
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Configure fast linker and install Rust toolchain
+              run: |
+                  SEP=$'\x1f'
+                  if command -v mold >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}linker=clang${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  elif command -v mold >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+                  elif command -v lld >/dev/null 2>&1; then
+                      echo "CARGO_ENCODED_RUSTFLAGS=--cfg${SEP}google_cloud_unstable_storage_bidi${SEP}-C${SEP}link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+                  fi
+                  rustup toolchain install 1.91.0 --profile minimal && rustup default 1.91.0
+            - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+              with:
+                  shared-key: rust-integration-ubuntu-24.04-v2
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+            - name: Build Rust runtime, test binaries, and SDK in parallel
+              run: |
+                  set -euo pipefail
+                  (bun install --frozen-lockfile && bun run --bun --cwd sdk build) > /tmp/sdk-build.log 2>&1 &
+                  pid_sdk=$!
+                  cargo build --locked --bins --tests
+                  wait "$pid_sdk" || { cat /tmp/sdk-build.log; exit 1; }
+                  cat /tmp/sdk-build.log
+            - name: Run WebSocket and restart integration tests in parallel
+              run: |
+                  set -euo pipefail
+                  cargo test --locked --lib -- --ignored > /tmp/ignored-lib.log 2>&1 &
+                  pid_lib=$!
+                  cargo test --locked --test host_memory -- --ignored > /tmp/ignored-host.log 2>&1 &
+                  pid_host=$!
+                  cargo test --locked --test it -- --ignored > /tmp/ignored-it.log 2>&1 &
+                  pid_it=$!
+                  rc=0
+                  wait "$pid_lib" || rc=1
+                  wait "$pid_host" || rc=1
+                  wait "$pid_it" || rc=1
+                  echo "=== lib --ignored ==="
+                  cat /tmp/ignored-lib.log
+                  echo "=== host_memory --ignored ==="
+                  cat /tmp/ignored-host.log
+                  echo "=== it --ignored ==="
+                  cat /tmp/ignored-it.log
+                  exit "$rc"
+
+    rust-examples:
+        name: SDK package and examples
+        runs-on: graphide-linux-x64-16
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
                   bun-version: "1.4.2"
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - run: bun install --frozen-lockfile
-            - run: bun run --bun --cwd sdk format:check
-            - run: bun run --bun --cwd packages/observer-ui format:check
-            - run: bun run --bun --cwd sdk test
-            - name: Validate HTTP and build TypeScript documentation
-              run: bun run --bun docs:check && bun run --bun --cwd sdk docs
+            - run: bun run --bun --cwd sdk build
+            - name: Check npm package and examples in parallel
+              run: |
+                  set -euo pipefail
+                  bun run --bun --cwd sdk package:check > /tmp/pkg.log 2>&1 &
+                  p1=$!
+                  (cd examples/chat && bun ../../sdk/dist/cli.js generate src/actors.ts && bun run build) > /tmp/chat.log 2>&1 &
+                  p2=$!
+                  (cd examples/ai-chat && bun run build) > /tmp/aichat.log 2>&1 &
+                  p3=$!
+                  (cd examples/documents && bun ../../sdk/dist/cli.js generate src/actors.ts && bun run build) > /tmp/docs.log 2>&1 &
+                  p4=$!
+                  rc=0
+                  wait "$p1" || rc=1
+                  wait "$p2" || rc=1
+                  wait "$p3" || rc=1
+                  wait "$p4" || rc=1
+                  echo "=== package:check ===" && cat /tmp/pkg.log
+                  echo "=== examples/chat ===" && cat /tmp/chat.log
+                  echo "=== examples/ai-chat ===" && cat /tmp/aichat.log
+                  echo "=== examples/documents ===" && cat /tmp/docs.log
+                  exit "$rc"
+
+    npm:
+        name: TypeScript package
+        runs-on: graphide-linux-x64-32
+        steps:
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - run: bun install --frozen-lockfile
+            - name: Format checks, HTTP docs check, and SDK tests in parallel
+              run: |
+                  set -euo pipefail
+                  bun run --bun --cwd sdk format:check > /tmp/fmt-sdk.log 2>&1 &
+                  p1=$!
+                  bun run --bun --cwd packages/observer-ui format:check > /tmp/fmt-ui.log 2>&1 &
+                  p2=$!
+                  bun run --bun docs:check > /tmp/docs-check.log 2>&1 &
+                  p3=$!
+                  bun run --bun --cwd sdk test > /tmp/sdk-test.log 2>&1 &
+                  p4=$!
+                  rc=0
+                  wait "$p1" || rc=1
+                  wait "$p2" || rc=1
+                  wait "$p3" || rc=1
+                  wait "$p4" || rc=1
+                  echo "=== sdk format:check ===" && cat /tmp/fmt-sdk.log
+                  echo "=== observer-ui format:check ===" && cat /tmp/fmt-ui.log
+                  echo "=== docs:check ===" && cat /tmp/docs-check.log
+                  echo "=== sdk test ===" && cat /tmp/sdk-test.log
+                  exit "$rc"
+            - name: Build TypeScript documentation and verify npm package
+              run: |
+                  set -euo pipefail
+                  bun run --bun --cwd sdk docs > /tmp/sdk-docs.log 2>&1 &
+                  p1=$!
+                  (cd sdk && bun pm pack --dry-run --ignore-scripts) > /tmp/pack.log 2>&1 &
+                  p2=$!
+                  rc=0
+                  wait "$p1" || rc=1
+                  wait "$p2" || rc=1
+                  cat /tmp/sdk-docs.log
+                  cat /tmp/pack.log
+                  exit "$rc"
             - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
               with:
                   name: typescript-api
                   path: .artifacts/api
                   include-hidden-files: true
                   if-no-files-found: error
-            - name: Verify npm package
-              working-directory: sdk
-              run: bun pm pack --dry-run --ignore-scripts
 
     helm:
         name: Kubernetes chart
-        runs-on: blacksmith-4vcpu-ubuntu-2404
+        runs-on: graphide-linux-x64-16
         steps:
             - uses: oven-sh/setup-bun@v2
               with:
@@ -148,11 +252,13 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - name: Install Helm
               run: |
-                  curl -fsSLO https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz
-                  curl -fsSLO https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz.sha256sum
-                  sha256sum --check helm-v3.19.0-linux-amd64.tar.gz.sha256sum
-                  tar -xzf helm-v3.19.0-linux-amd64.tar.gz
-                  sudo install linux-amd64/helm /usr/local/bin/helm
+                  if ! command -v helm >/dev/null 2>&1; then
+                      curl -fsSLO https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz
+                      curl -fsSLO https://get.helm.sh/helm-v3.19.0-linux-amd64.tar.gz.sha256sum
+                      sha256sum --check helm-v3.19.0-linux-amd64.tar.gz.sha256sum
+                      tar -xzf helm-v3.19.0-linux-amd64.tar.gz
+                      sudo install linux-amd64/helm /usr/local/bin/helm
+                  fi
             - run: helm lint charts/durable-actors -f charts/durable-actors/ci/values.yaml
             - run: bun test --timeout 60000 tests/scripts/chart-image.test.mjs tests/scripts/python-release.test.mjs
             - run: helm package charts/durable-actors --destination .artifacts/charts
